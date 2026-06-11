@@ -586,8 +586,23 @@ async function sendMail(opts, cfg) {
   await t.sendMail({ from:'"'+(cfg.smtp_nome_remetente||'TecnoIT')+'" <'+cfg.smtp_usuario+'>', ...opts });
 }
 
-async function buildTicketRow(zid, assigneeId, t, payload, tipo = 'normal', amap = null) {
+async function buildTicketRow(zid, assigneeId, t, payload, tipo = 'normal', amap = null, ticketFieldMap = null) {
   const assigneeMap = amap || await getAssigneeMap();
+  const groupId = t.group_id ?? payload.group_id ?? null;
+  const organizationId = t.organization_id ?? payload.organization_id ?? null;
+  const organizationName = t.organization?.name || payload.organization?.name || null;
+  let produto = payload?.produto || t?.produto || null;
+  if (!produto && ticketFieldMap) {
+    const meta = extractImportTicketMeta(t || {}, ticketFieldMap);
+    if (meta?.produto && meta.produto !== '-') produto = meta.produto;
+  }
+  const requesterName =
+    t.requester?.name ||
+    t.requester_name ||
+    payload.requester_name ||
+    t.subject ||
+    payload.subject ||
+    'Cliente';
   // Resolve consultor_id pelo assignee_id
   const { rows } = await db.query(
     'SELECT usuario_id FROM ids_atendente WHERE id_zendesk = $1 LIMIT 1',
@@ -603,13 +618,34 @@ async function buildTicketRow(zid, assigneeId, t, payload, tipo = 'normal', amap
     consultor_id:         rows[0]?.usuario_id || null,
     id_assignee_zendesk:  String(assigneeId),
     nome_consultor:       assigneeMap[String(assigneeId)] || 'ID: '+assigneeId,
-    nome_cliente:         t.requester?.name  || t.requester_name  || payload.requester_name  || 'Cliente',
+    nome_cliente:         requesterName,
     email_cliente:        t.requester?.email || t.requester_email || payload.requester_email || null,
+    produto:              produto || null,
+    group_id_zendesk:     groupId ? String(groupId) : null,
+    organization_id_zendesk: organizationId ? String(organizationId) : null,
+    organization_name:    organizationName || null,
     tags:                 t.tags || [],
     iniciado_por_ia:      (t.tags || []).includes('claudia_escalado_n2'),
     criado_no_zendesk:    t.created_at || null,
     resolvido_no_zendesk: t.updated_at || t.solved_at || null,
   };
+}
+
+async function fetchZendeskOrganizationNameMap(cfg, orgIds, context = 'ORG') {
+  const ids = [...new Set((orgIds || []).map(v => String(v || '').trim()).filter(Boolean))];
+  const out = new Map();
+  if (!ids.length) return out;
+
+  for (let i = 0; i < ids.length; i += 100) {
+    const slice = ids.slice(i, i + 100);
+    const data = await zendeskRequest(`/api/v2/organizations/show_many.json?ids=${slice.join(',')}`, cfg, context);
+    (data.organizations || []).forEach(org => {
+      const id = String(org?.id || '').trim();
+      if (!id) return;
+      out.set(id, org?.name || null);
+    });
+  }
+  return out;
 }
 
 function toPlainText(v) {
@@ -733,8 +769,22 @@ function calcTotalAtendimentosNote(totalEquipe, totalConsultores, totalConsultor
 const GOOGLE_PEER_REVIEW_SPREADSHEET_ID = process.env.GOOGLE_PEER_REVIEW_SPREADSHEET_ID || '1efsY4SaFUoCOCVyUlL4FUvHHQXQw-8A7RNyqA4uQfwM';
 const GOOGLE_PEER_REVIEW_SHEET_GID = String(process.env.GOOGLE_PEER_REVIEW_SHEET_GID || '1443887643');
 const GOOGLE_PEER_REVIEW_RANGE = process.env.GOOGLE_PEER_REVIEW_RANGE || 'A:ZZ';
-const GOOGLE_PEER_REVIEW_CREDENTIALS_FILE = process.env.GOOGLE_PEER_REVIEW_CREDENTIALS_FILE
-  || path.resolve(__dirname, '..', 'credenciais para conectar com o google.txt');
+function resolveGooglePeerReviewCredentialsFile() {
+  const configured = String(process.env.GOOGLE_PEER_REVIEW_CREDENTIALS_FILE || '').trim();
+  const candidates = [
+    configured,
+    path.resolve(process.cwd(), 'credenciais para conectar com o google.txt'),
+    path.resolve(__dirname, 'credenciais para conectar com o google.txt'),
+    path.resolve(__dirname, '..', 'credenciais para conectar com o google.txt'),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return configured || candidates[candidates.length - 1] || '';
+}
+
+const GOOGLE_PEER_REVIEW_CREDENTIALS_FILE = resolveGooglePeerReviewCredentialsFile();
 
 const CONSULTANT_RANK_METRICS = ['csat', 'atendimento', 'negativados', 'pdca', 'total_atendimentos', 'avaliacoes_pares'];
 
@@ -4752,9 +4802,9 @@ app.post('/webhook/zendesk', async (req, res) => {
     if (rows.length) return res.status(200).json({ message: 'Ja registrado' });
     const row = await buildTicketRow(zid, aid, t, p, 'normal');
     await db.query(`
-      INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,email_cliente,tags,iniciado_por_ia,criado_no_zendesk,resolvido_no_zendesk)
-      VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::varchar,$12,$13,$14::timestamptz,$15::timestamptz)
-    `, [row.id_zendesk,row.tipo,row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente,row.email_cliente,row.tags,row.iniciado_por_ia,row.criado_no_zendesk,row.resolvido_no_zendesk]);
+      INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,email_cliente,produto,group_id_zendesk,organization_id_zendesk,organization_name,tags,iniciado_por_ia,criado_no_zendesk,resolvido_no_zendesk)
+      VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::varchar,$12::varchar,$13::varchar,$14::varchar,$15::varchar,$16,$17,$18::timestamptz,$19::timestamptz)
+    `, [row.id_zendesk,row.tipo,row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente,row.email_cliente,row.produto,row.group_id_zendesk,row.organization_id_zendesk,row.organization_name,row.tags,row.iniciado_por_ia,row.criado_no_zendesk,row.resolvido_no_zendesk]);
     res.status(200).json({ message: 'Ticket recebido', ticket_id: zid });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -4906,18 +4956,19 @@ app.post('/api/zendesk/import', authenticate, canEvaluate, async (req, res) => {
   const { rows: existingRows } = await db.query('SELECT id_zendesk FROM tickets');
   const existing = new Set(existingRows.map(r => r.id_zendesk));
   const amap = await getAssigneeMap();
+  const ticketFieldMap = await fetchZendeskTicketFieldMap(cfg).catch(() => ({}));
   let imported = 0;
   for (const zid of ticket_ids) {
     if (existing.has(String(zid))) continue;
     try {
       const d = await zendeskRequest('/api/v2/tickets/'+zid+'.json', cfg);
       const t = d.ticket;
-      const row = await buildTicketRow(String(t.id), String(t.assignee_id||''), t, t, 'normal', amap);
+      const row = await buildTicketRow(String(t.id), String(t.assignee_id||''), t, t, 'normal', amap, ticketFieldMap);
       await db.query(`
-        INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,email_cliente,tags,iniciado_por_ia,criado_no_zendesk,resolvido_no_zendesk)
-        VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::varchar,$12,$13,$14::timestamptz,$15::timestamptz)
+        INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,email_cliente,produto,group_id_zendesk,organization_id_zendesk,organization_name,tags,iniciado_por_ia,criado_no_zendesk,resolvido_no_zendesk)
+        VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::varchar,$12::varchar,$13::varchar,$14::varchar,$15::varchar,$16,$17,$18::timestamptz,$19::timestamptz)
         ON CONFLICT (id_zendesk) DO NOTHING
-      `, [row.id_zendesk,row.tipo,row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente,row.email_cliente,row.tags,row.iniciado_por_ia,row.criado_no_zendesk,row.resolvido_no_zendesk]);
+      `, [row.id_zendesk,row.tipo,row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente,row.email_cliente,row.produto,row.group_id_zendesk,row.organization_id_zendesk,row.organization_name,row.tags,row.iniciado_por_ia,row.criado_no_zendesk,row.resolvido_no_zendesk]);
       imported++;
     } catch (e) { console.warn('[IMPORT]', zid, e.message); }
   }
@@ -5163,7 +5214,7 @@ app.get('/api/tickets', authenticate, async (req, res) => {
 
     if (search) {
       const s = `%${search}%`;
-      conditions.push(`(id_zendesk ILIKE $${params.length+1} OR assunto ILIKE $${params.length+1} OR nome_cliente ILIKE $${params.length+1})`);
+      conditions.push(`(id_zendesk ILIKE $${params.length+1} OR assunto ILIKE $${params.length+1} OR nome_cliente ILIKE $${params.length+1} OR COALESCE(produto,'') ILIKE $${params.length+1} OR COALESCE(group_id_zendesk,'') ILIKE $${params.length+1} OR COALESCE(organization_name,'') ILIKE $${params.length+1} OR COALESCE(organization_id_zendesk,'') ILIKE $${params.length+1})`);
       params.push(s);
     }
 
@@ -5172,12 +5223,70 @@ app.get('/api/tickets', authenticate, async (req, res) => {
     const total = Number(countRes.rows[0].count);
     const offset = (Number(page)-1)*Number(limit);
     const { rows } = await db.query(`SELECT * FROM tickets ${where} ORDER BY importado_em DESC LIMIT $${params.length+1} OFFSET $${params.length+2}`, [...params, Number(limit), offset]);
+    const rowsNeedingTicketMeta = rows.filter(r => !r.produto || !r.group_id_zendesk || !r.organization_id_zendesk || !r.organization_name);
+    if (rowsNeedingTicketMeta.length) {
+      try {
+        const cfg = await getCfgForUser(req.user);
+        if (cfg?.zendesk_subdominio && cfg?.zendesk_token) {
+          const ticketFieldMap = await fetchZendeskTicketFieldMap(cfg).catch(() => ({}));
+          const rowsMissingMeta = rowsNeedingTicketMeta.filter(r => /^\d+$/.test(String(r.id_zendesk || '')));
+          if (rowsMissingMeta.length) {
+            const ticketIds = rowsMissingMeta.map(r => String(r.id_zendesk));
+            for (let i = 0; i < ticketIds.length; i += 100) {
+              const slice = ticketIds.slice(i, i + 100);
+              const d = await zendeskRequest(`/api/v2/tickets/show_many.json?ids=${slice.join(',')}`, cfg, 'TICKETS_ORG_BY_TICKET');
+              const byTicketId = new Map((d.tickets || []).map(t => [String(t.id), t]));
+              for (const row of rowsMissingMeta) {
+                const tk = byTicketId.get(String(row.id_zendesk));
+                const groupId = tk?.group_id ? String(tk.group_id) : null;
+                const orgId = tk?.organization_id ? String(tk.organization_id) : null;
+                let produto = row.produto || null;
+                if (!produto && tk) {
+                  const meta = extractImportTicketMeta(tk, ticketFieldMap);
+                  if (meta?.produto && meta.produto !== '-') produto = meta.produto;
+                }
+                if (!groupId && !orgId && !produto) continue;
+                row.group_id_zendesk = groupId || row.group_id_zendesk || null;
+                row.organization_id_zendesk = orgId || row.organization_id_zendesk || null;
+                row.produto = produto || row.produto || null;
+                await db.query(
+                  'UPDATE tickets SET produto = COALESCE($1, produto), group_id_zendesk = COALESCE($2, group_id_zendesk), organization_id_zendesk = COALESCE($3, organization_id_zendesk) WHERE id = $4',
+                  [produto, groupId, orgId, row.id]
+                );
+              }
+            }
+          }
+
+          const missingOrgRows = rows.filter(r => r.organization_id_zendesk && !r.organization_name);
+          const orgMap = await fetchZendeskOrganizationNameMap(
+            cfg,
+            missingOrgRows.map(r => r.organization_id_zendesk),
+            'TICKETS_ORG_LOOKUP'
+          );
+          for (const row of missingOrgRows) {
+            const orgName = orgMap.get(String(row.organization_id_zendesk || ''));
+            if (!orgName) continue;
+            row.organization_name = orgName;
+            await db.query(
+              'UPDATE tickets SET organization_name = $1 WHERE id = $2',
+              [orgName, row.id]
+            );
+          }
+        }
+      } catch (e) {
+        console.warn('[ORG LOOKUP]', e.message);
+      }
+    }
     const tickets = rows.map(t => ({
       ...t,
       zendesk_id:         t.id_zendesk,
       subject:            t.assunto,
       consultant_name:    t.nome_consultor,
       requester_name:     t.nome_cliente,
+      produto:            t.produto || null,
+      group_id:           t.group_id_zendesk || null,
+      organization_id:    t.organization_id_zendesk || null,
+      organization_name:  t.organization_name || null,
       ai_initiated:       t.iniciado_por_ia,
       discarded:          t.descartado,
       evaluated:          t.avaliado,
@@ -5210,6 +5319,10 @@ app.get('/api/tickets/:id', authenticate, async (req, res) => {
       consultant_name:   t.nome_consultor,
       requester_name:    t.nome_cliente,
       requester_email:   t.email_cliente,
+      produto:          t.produto || null,
+      group_id:          t.group_id_zendesk || null,
+      organization_id:   t.organization_id_zendesk || null,
+      organization_name: t.organization_name || null,
       ai_initiated:      t.iniciado_por_ia,
       ai_analysis:       t.analise_ia,
       discarded:         t.descartado,
@@ -5632,20 +5745,21 @@ app.post('/api/csat/import', authenticate, canEvaluate, async (req, res) => {
   const { rows: existingRows } = await db.query("SELECT id_zendesk FROM tickets WHERE tipo = 'csat'");
   const existing = new Set(existingRows.map(r => r.id_zendesk));
   const amap = await getAssigneeMap();
+  const ticketFieldMap = await fetchZendeskTicketFieldMap(cfg).catch(() => ({}));
   let imported = 0;
   for (const zid of ticket_ids) {
     if (existing.has(String(zid))) continue;
     try {
       const d = await zendeskRequest('/api/v2/tickets/'+zid+'.json', cfg);
       const t = d.ticket;
-      const row = await buildTicketRow(String(t.id), String(t.assignee_id||''), t, t, 'csat', amap);
+      const row = await buildTicketRow(String(t.id), String(t.assignee_id||''), t, t, 'csat', amap, ticketFieldMap);
       await db.query(`
-        INSERT INTO tickets (id_zendesk,tipo,assunto,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,tags,iniciado_por_ia,nota_csat,comentario_csat,resolvido_no_zendesk)
-        VALUES ($1,'csat',$2,'resolvido',$3,$4::uuid,$5,$6,$7,$8,$9,$10::varchar,$11::varchar,$12::timestamptz)
+        INSERT INTO tickets (id_zendesk,tipo,assunto,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,produto,group_id_zendesk,organization_id_zendesk,organization_name,tags,iniciado_por_ia,nota_csat,comentario_csat,resolvido_no_zendesk)
+        VALUES ($1,'csat',$2,'resolvido',$3,$4::uuid,$5,$6,$7,$8::varchar,$9::varchar,$10::varchar,$11::varchar,$12,$13,$14::varchar,$15::varchar,$16::timestamptz)
         ON CONFLICT (id_zendesk) DO NOTHING
       `, [
         row.id_zendesk, row.assunto, row.canal, row.consultor_id, row.id_assignee_zendesk,
-        row.nome_consultor, row.nome_cliente, row.tags, row.iniciado_por_ia,
+        row.nome_consultor, row.nome_cliente, row.produto, row.group_id_zendesk, row.organization_id_zendesk, row.organization_name, row.tags, row.iniciado_por_ia,
         t.satisfaction_rating?.score || 'bad',
         t.satisfaction_rating?.comment || null,
         t.updated_at || null,
@@ -5678,7 +5792,7 @@ app.get('/api/csat/tickets', authenticate, async (req, res) => {
 
     if (search) {
       const s = `%${search}%`;
-      conditions.push(`(id_zendesk ILIKE $${params.length+1} OR assunto ILIKE $${params.length+1} OR nome_cliente ILIKE $${params.length+1})`);
+      conditions.push(`(id_zendesk ILIKE $${params.length+1} OR assunto ILIKE $${params.length+1} OR nome_cliente ILIKE $${params.length+1} OR COALESCE(produto,'') ILIKE $${params.length+1} OR COALESCE(group_id_zendesk,'') ILIKE $${params.length+1} OR COALESCE(organization_name,'') ILIKE $${params.length+1} OR COALESCE(organization_id_zendesk,'') ILIKE $${params.length+1})`);
       params.push(s);
     }
 
@@ -5693,6 +5807,10 @@ app.get('/api/csat/tickets', authenticate, async (req, res) => {
       subject:             t.assunto,
       consultant_name:     t.nome_consultor,
       requester_name:      t.nome_cliente,
+      produto:             t.produto || null,
+      group_id:            t.group_id_zendesk || null,
+      organization_id:     t.organization_id_zendesk || null,
+      organization_name:   t.organization_name || null,
       satisfaction_rating: t.nota_csat,
       satisfaction_comment:t.comentario_csat,
       ai_initiated:        t.iniciado_por_ia,
@@ -5725,6 +5843,10 @@ app.get('/api/csat/tickets/:id', authenticate, async (req, res) => {
       consultant_name:     t.nome_consultor,
       requester_name:      t.nome_cliente,
       requester_email:     t.email_cliente,
+      produto:             t.produto || null,
+      group_id:            t.group_id_zendesk || null,
+      organization_id:     t.organization_id_zendesk || null,
+      organization_name:   t.organization_name || null,
       satisfaction_rating: t.nota_csat,
       satisfaction_comment:t.comentario_csat,
       ai_initiated:        t.iniciado_por_ia,
@@ -5998,10 +6120,10 @@ app.post('/api/admin/simulate-ticket', authenticate, canEvaluate, async (req, re
       updated_at: new Date().toISOString()
     }, {}, 'normal', amap);
     const { rows } = await db.query(`
-      INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente)
-      VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10)
+      INSERT INTO tickets (id_zendesk,tipo,assunto,descricao,status,canal,consultor_id,id_assignee_zendesk,nome_consultor,nome_cliente,produto,group_id_zendesk,organization_id_zendesk,organization_name)
+      VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::varchar,$12::varchar,$13::varchar,$14::varchar)
       RETURNING *
-    `, [row.id_zendesk,'normal',row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente]);
+    `, [row.id_zendesk,'normal',row.assunto,row.descricao,row.status,row.canal,row.consultor_id,row.id_assignee_zendesk,row.nome_consultor,row.nome_cliente,row.produto,row.group_id_zendesk,row.organization_id_zendesk,row.organization_name]);
     res.status(201).json({ message: 'Ticket simulado criado', ticket: rows[0] });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -6079,6 +6201,10 @@ async function autoInit() {
     nome_consultor VARCHAR(200),
     nome_cliente VARCHAR(200),
     email_cliente VARCHAR(200),
+    produto VARCHAR(200),
+    group_id_zendesk VARCHAR(50),
+    organization_id_zendesk VARCHAR(50),
+    organization_name VARCHAR(200),
     tags TEXT[] DEFAULT '{}',
     iniciado_por_ia BOOLEAN DEFAULT FALSE,
     avaliado BOOLEAN DEFAULT FALSE,
@@ -6102,6 +6228,10 @@ async function autoInit() {
   await db.query(`CREATE INDEX IF NOT EXISTS idx_tickets_tipo ON tickets(tipo)`);
   await db.query(`CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(id_assignee_zendesk)`);
   await db.query(`CREATE INDEX IF NOT EXISTS idx_tickets_avaliado ON tickets(avaliado, descartado)`);
+  await db.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS produto VARCHAR(200)`);
+  await db.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS group_id_zendesk VARCHAR(50)`);
+  await db.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS organization_id_zendesk VARCHAR(50)`);
+  await db.query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS organization_name VARCHAR(200)`);
 
   await db.query(`CREATE TABLE IF NOT EXISTS pdca_tickets (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

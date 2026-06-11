@@ -8,10 +8,45 @@ Plataforma de avaliação de atendimentos integrada ao Zendesk.
 
 ```bash
 npm install
-node server.js
+npm start
 ```
 
 Acesse: **http://localhost:3001**
+
+### Windows
+
+```bash
+npm install
+npm start
+```
+
+Ou, se preferir:
+
+```bat
+iniciar.bat
+```
+
+### Linux
+
+```bash
+npm install
+npm start
+```
+
+Ou, se preferir:
+
+```bash
+chmod +x iniciar.sh
+./iniciar.sh
+```
+
+### Desenvolvimento
+
+```bash
+npm run dev
+```
+
+Se precisar inicializar manualmente, rode `npm run init`.
 
 > Na primeira execução, os usuários e senhas são gerados automaticamente.
 

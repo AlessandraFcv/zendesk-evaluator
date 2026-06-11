@@ -629,7 +629,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--fb);min-height:100
     <div class="table-wrap">
       <table>
         <thead><tr id="tickets-thead">
-          <th>ID</th><th>Assunto</th><th>Cliente</th>
+          <th>ID</th><th>Assunto</th><th>Cliente</th><th>SH</th><th>Produto</th>
           <th id="th-consultant" style="display:none">Consultor</th>
           <th>Recebido</th>
           <th id="th-status">Status</th>
@@ -1932,7 +1932,10 @@ async function loadTickets() {
     if (searchLow) tickets = tickets.filter(t =>
       String(t.id_zendesk || t.zendesk_id || '').includes(searchLow) ||
       (t.assunto || t.subject || '').toLowerCase().includes(searchLow) ||
-      (t.nome_cliente || t.requester_name || '').toLowerCase().includes(searchLow)
+      (t.nome_cliente || t.requester_name || '').toLowerCase().includes(searchLow) ||
+      (t.organization_name || '').toLowerCase().includes(searchLow) ||
+      String(t.organization_id || '').toLowerCase().includes(searchLow) ||
+      String(t.produto || '').toLowerCase().includes(searchLow)
     );
     if (consultantFilter) tickets = tickets.filter(t => (t.nome_consultor || t.consultant_name || '') === consultantFilter);
     renderTickets(tickets, consultantFilter ? tickets.length : total, pages);
@@ -1944,7 +1947,7 @@ function renderTickets(tickets, total, pages) {
   document.getElementById('tickets-count').textContent = total+' ticket'+(total!==1?'s':'');
   const ev   = canEval();
   const cons = !ev && !isGroupManager(); // consultor puro
-  const cols = ev ? 7 : cons ? 5 : 6;
+  const cols = ev ? 9 : cons ? 7 : 8;
 
   if (!tickets.length) {
     tbody.innerHTML = `<tr><td colspan="${cols}"><div class="empty-state"><div class="icon">📭</div><p>Nenhum ticket encontrado.</p></div></td></tr>`;
@@ -1956,7 +1959,10 @@ function renderTickets(tickets, total, pages) {
     const discarded = t.discarded===true||t.descartado===true;
     const isCsat    = t.tipo === 'csat';
     const subject   = t.assunto || t.subject || '–';
-    const cliente   = t.nome_cliente || t.requester_name || '–';
+    const rawCliente = t.nome_cliente || t.requester_name || '';
+    const cliente   = (!rawCliente || rawCliente.toLowerCase() === 'cliente') ? subject : rawCliente;
+    const shValue   = t.organization_name || t.organization_id || '–';
+    const produtoValue = t.produto || '–';
     const zid       = t.id_zendesk || t.zendesk_id || 'N/A';
     const recebido  = t.importado_em || t.received_at;
 
@@ -1972,6 +1978,8 @@ function renderTickets(tickets, total, pages) {
         <td><span class="ticket-id">#${zid}</span></td>
         <td><span class="ticket-subject" title="${subject}">${subject}</span>${csatBadge}${aiBadge}</td>
         <td style="font-size:.83rem">${cliente}</td>
+        <td style="font-size:.83rem">${shValue}</td>
+        <td style="font-size:.83rem">${produtoValue}</td>
         <td style="font-size:.76rem;color:var(--muted);font-family:var(--fm)">${fmtDate(recebido)}</td>
         <td><button class="btn-action view" onclick="viewTicket('${t.id}','${t.tipo||''}')">👁 Ver${replyDot}${cmtDot}</button></td>
       </tr>`;
@@ -2006,6 +2014,8 @@ function renderTickets(tickets, total, pages) {
       <td><span class="ticket-id">#${zid}</span></td>
       <td><span class="ticket-subject" title="${subject}">${subject}</span>${(t.ai_initiated||t.iniciado_por_ia)?` <span class="ai-init-badge">🤖 IA</span>`:''}</td>
       <td style="font-size:.83rem">${cliente}</td>
+      <td style="font-size:.83rem">${shValue}</td>
+      <td style="font-size:.83rem">${produtoValue}</td>
       ${ev?`<td><span class="consultant-tag">${t.nome_consultor||t.consultant_name||'–'}</span></td>`:''}
       <td style="font-size:.76rem;color:var(--muted);font-family:var(--fm)">${fmtDate(recebido)}</td>
       <td>${statusHtml}</td>
@@ -2097,9 +2107,16 @@ async function openImportModal() {
 
     <!-- Barra de filtro pós-busca -->
     <div id="imp-filter-bar" style="display:none;margin-bottom:10px">
-      <div class="form-field" style="margin:0;position:relative">
-        <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:.8rem;color:var(--muted)">🔍</span>
-        <input class="form-input" id="imp-search" placeholder="Filtrar por nº ou assunto..." oninput="applyImportFilter()" style="padding-left:30px">
+      <div style="display:grid;grid-template-columns:1fr 260px;gap:10px">
+        <div class="form-field" style="margin:0;position:relative">
+          <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:.8rem;color:var(--muted)">🔍</span>
+          <input class="form-input" id="imp-search" placeholder="Filtrar por nº ou assunto..." oninput="applyImportFilter()" style="padding-left:30px">
+        </div>
+        <div class="form-field" style="margin:0">
+          <select class="select-input" id="imp-product-filter" onchange="applyImportFilter()">
+            <option value="">Todos os produtos</option>
+          </select>
+        </div>
       </div>
     </div>
 
@@ -2154,6 +2171,8 @@ function switchImportMode(mode) {
   document.getElementById('imp-footer').style.display = 'none';
   document.getElementById('imp-select-bar').style.display = 'none';
   document.getElementById('imp-filter-bar').style.display = 'none';
+  const pf = document.getElementById('imp-product-filter');
+  if (pf) pf.value = '';
 }
 
 function toggleGroupPicker() {
@@ -2238,16 +2257,55 @@ let _impFilteredTickets = []; // lista após filtro IA
 const IMP_PAGE_SIZE = 10;
 let _impPage = 1;
 
+function isImportFilterActive() {
+  const onlyAI = !!document.getElementById('imp-only-ai')?.checked;
+  const search = (document.getElementById('imp-search')?.value || '').trim();
+  const product = (document.getElementById('imp-product-filter')?.value || '').trim();
+  return onlyAI || !!search || !!product;
+}
+
+function populateImportProductFilter(tickets = []) {
+  const sel = document.getElementById('imp-product-filter');
+  if (!sel) return;
+  const previous = sel.value || '';
+  const products = [...new Set(
+    (tickets || [])
+      .map(t => String(t?.produto || '').trim())
+      .filter(v => v && v !== '-')
+  )].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  sel.innerHTML = '<option value="">Todos os produtos</option>' +
+    products.map(p => `<option value="${escHtml(p)}">${escHtml(p)}</option>`).join('');
+  if (previous && products.includes(previous)) sel.value = previous;
+}
+
+function getCurrentImportList() {
+  return isImportFilterActive() ? _impFilteredTickets : _impAllTickets;
+}
+
+function persistVisibleImportSelection() {
+  document.querySelectorAll('.import-ticket-cb:not([disabled])').forEach(cb => {
+    const t = _impAllTickets.find(x => String(x.zendesk_id) === cb.value);
+    if (t) t._checked = cb.checked;
+  });
+}
+
 // Aplica filtros combinados: IA + busca por texto/número
 function applyImportFilter() {
+  persistVisibleImportSelection();
   const onlyAI = document.getElementById('imp-only-ai')?.checked;
   const search = (document.getElementById('imp-search')?.value || '').trim().toLowerCase();
+  const product = (document.getElementById('imp-product-filter')?.value || '').trim().toLowerCase();
   _impFilteredTickets = _impAllTickets.filter(t => {
     if (onlyAI && !t.ai_initiated) return false;
+    if (product) {
+      const ticketProduct = String(t.produto || '').trim().toLowerCase();
+      if (ticketProduct !== product) return false;
+    }
     if (search) {
       const matchId   = String(t.zendesk_id).includes(search);
       const matchSubj = (t.subject || '').toLowerCase().includes(search);
-      if (!matchId && !matchSubj) return false;
+      const matchProd = (t.produto || '').toLowerCase().includes(search);
+      if (!matchId && !matchSubj && !matchProd) return false;
     }
     return true;
   });
@@ -2258,9 +2316,7 @@ function applyImportFilter() {
 const applyIAFilter = applyImportFilter;
 
 function renderImportPage() {
-  const list    = _impFilteredTickets.length || document.getElementById('imp-search')?.value || document.getElementById('imp-only-ai')?.checked
-    ? _impFilteredTickets
-    : _impAllTickets;
+  const list    = getCurrentImportList();
   const start   = (_impPage - 1) * IMP_PAGE_SIZE;
   const page    = list.slice(start, start + IMP_PAGE_SIZE);
   const total   = list.length;
@@ -2268,9 +2324,9 @@ function renderImportPage() {
   const newOnes = list.filter(t => !t.already_imported).length;
 
   const rows = page.map(t => `
-    <div class="import-ticket-row ${t.already_imported?'already':'selected'}" id="itr-${t.zendesk_id}">
+    <div class="import-ticket-row ${t.already_imported?'already':((t._checked !== false)?'selected':'')}" id="itr-${t.zendesk_id}">
       <input type="checkbox" class="import-ticket-cb" id="icb-${t.zendesk_id}" value="${t.zendesk_id}"
-        ${t.already_imported?'disabled':'checked'} ${t.already_imported?'':'onchange="syncImportMaster()"'}>
+        ${t.already_imported?'disabled':((t._checked !== false) ? 'checked' : '')} ${t.already_imported?'':'onchange="syncImportMaster()"'}>
       <div class="import-ticket-info">
         <div class="import-ticket-id">#${t.zendesk_id} ${t.ai_initiated?'<span class="ai-init-badge">🤖 IA</span>':''}</div>
         <div class="import-ticket-subj">${escHtml(t.subject || 'Sem assunto')}</div>
@@ -2298,11 +2354,17 @@ function renderImportPage() {
   const empty = `<div class="empty-state" style="padding:20px"><div class="icon">🔍</div><p>Nenhum ticket encontrado com esses filtros.</p></div>`;
   document.getElementById('imp-results').innerHTML = (rows || empty) + pag;
   updateImportSummary(total, newOnes);
+  const master = document.getElementById('imp-check-all');
+  if (master) {
+    const current = getCurrentImportList().filter(t => !t.already_imported);
+    const selected = current.filter(t => t._checked !== false);
+    master.checked = current.length > 0 && selected.length === current.length;
+  }
 }
 
 function goImpPage(p) {
-  const list  = (_impFilteredTickets.length || document.getElementById('imp-search')?.value || document.getElementById('imp-only-ai')?.checked)
-    ? _impFilteredTickets : _impAllTickets;
+  persistVisibleImportSelection();
+  const list  = getCurrentImportList();
   const pages = Math.ceil(list.length / IMP_PAGE_SIZE);
   if (p < 1 || p > pages) return;
   _impPage = p;
@@ -2319,7 +2381,14 @@ function _afterFetchTickets(allTickets) {
   _impPage = 1;
   // Mostra barra de filtro pós-busca
   const fb = document.getElementById('imp-filter-bar');
-  if (fb) { fb.style.display = 'block'; const s = document.getElementById('imp-search'); if (s) s.value = ''; }
+  if (fb) {
+    fb.style.display = 'block';
+    const s = document.getElementById('imp-search');
+    if (s) s.value = '';
+    populateImportProductFilter(allTickets);
+    const p = document.getElementById('imp-product-filter');
+    if (p) p.value = '';
+  }
   applyImportFilter();
   document.getElementById('imp-footer').style.display = 'block';
   document.getElementById('imp-select-bar').style.display = 'flex';
@@ -2394,6 +2463,7 @@ async function fetchImportByIds() {
 function toggleAllImport(check) {
   // Marca/desmarca em memória (todos, não só os visíveis)
   _impAllTickets.forEach(t => { if (!t.already_imported) t._checked = check; });
+  _impFilteredTickets.forEach(t => { if (!t.already_imported) t._checked = check; });
   // Atualiza checkboxes visíveis
   document.querySelectorAll('.import-ticket-cb:not([disabled])').forEach(cb => {
     cb.checked = check;
@@ -2417,10 +2487,15 @@ function updateImportSummary(total, newOnes) {
 }
 
 function syncImportMaster() {
-  const all  = document.querySelectorAll('.import-ticket-cb:not([disabled])');
-  const checked = [...all].filter(cb => cb.checked);
+  persistVisibleImportSelection();
+  document.querySelectorAll('.import-ticket-cb:not([disabled])').forEach(cb => {
+    const row = cb.closest('.import-ticket-row');
+    if (row) row.classList.toggle('selected', cb.checked);
+  });
+  const current = getCurrentImportList().filter(t => !t.already_imported);
+  const selected = current.filter(t => t._checked !== false);
   const master = document.getElementById('imp-check-all');
-  if (master) master.checked = checked.length === all.length;
+  if (master) master.checked = current.length > 0 && selected.length === current.length;
   updateImportSummary();
 }
 

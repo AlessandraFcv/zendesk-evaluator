@@ -1,0 +1,24 @@
+[Unit]
+Description=Zendesk Evaluator
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=SEU_USUARIO
+Group=SEU_USUARIO
+WorkingDirectory=/opt/zendesk-evaluator
+Environment=NODE_ENV=production
+EnvironmentFile=/opt/zendesk-evaluator/.env
+ExecStart=/opt/zendesk-evaluator/scripts/start-linux.sh
+Restart=always
+RestartSec=5
+
+# Ajuste se precisar de outro PATH para Node instalado via nvm ou pacote do sistema.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/home/SEU_USUARIO/.nvm/versions/node/current/bin
+
+StandardOutput=append:/var/log/zendesk-evaluator.log
+StandardError=append:/var/log/zendesk-evaluator-error.log
+
+[Install]
+WantedBy=multi-user.target
